@@ -150,17 +150,28 @@ def render_cut(src: Path, keep, out: Path, ffmpeg: str, *, video: bool = False, 
     with tempfile.TemporaryDirectory() as td:
         script = Path(td) / "cut.txt"
         script.write_text(";\n".join(lines), encoding="utf-8")
-        cmd = [ffmpeg, "-y", "-nostdin", "-v", "error", "-i", str(src), "-filter_complex_script", str(script)]
+        tail = []
         if video:
-            cmd += ["-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            tail = ["-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
         else:
-            cmd += ["-map", "[a]", "-c:a", "libmp3lame", "-b:a", f"{kbps}k", str(out)]
-        try:
-            _run_ffmpeg(cmd)
-        except RuntimeError as e:
-            out.unlink(missing_ok=True)
-            raise RuntimeError("The edited file could not be saved: " + str(e)) from e
+            tail = ["-map", "[a]", "-c:a", "libmp3lame", "-b:a", f"{kbps}k", str(out)]
+        # Newer ffmpeg (7+) reads the graph with "-/filter_complex FILE" and has dropped "-filter_complex_script";
+        # older ffmpeg only knows the second form. Try the new one first, fall back to the old one.
+        last = None
+        for opt in ("-/filter_complex", "-filter_complex_script"):
+            cmd = [ffmpeg, "-y", "-nostdin", "-v", "error", "-i", str(src), opt, str(script)] + tail
+            try:
+                _run_ffmpeg(cmd)
+                last = None
+                break
+            except RuntimeError as e:
+                last = e
+                out.unlink(missing_ok=True)
+                if "nrecognized option" not in str(e) and "Option not found" not in str(e) and "Error splitting the argument list" not in str(e):
+                    break
+        if last is not None:
+            raise RuntimeError("The edited file could not be saved: " + str(last)) from last
     if not out.exists() or out.stat().st_size < 500:
         out.unlink(missing_ok=True)
         raise RuntimeError("The edited file could not be saved.")
