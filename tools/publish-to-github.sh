@@ -93,7 +93,14 @@ if git diff --cached --quiet; then echo "No new changes to save"; else git commi
 PUSH_URL="$GIT_BASE/$GH_USER/$REPO.git"
 case "$GIT_BASE" in https://*) PUSH_URL="https://$GH_USER:$GH_TOKEN@${GIT_BASE#https://}/$GH_USER/$REPO.git" ;; esac
 # credential.helper= : do not use (or fill) the Windows saved logins, so the other account can never be used by mistake
-if ! OUT="$(git -c credential.helper= push -u "$PUSH_URL" main 2>&1)"; then
+PUSHED=no
+if OUT="$(git -c credential.helper= push -u "$PUSH_URL" main 2>&1)"; then PUSHED=yes
+elif echo "$OUT" | grep -qiE "rejected|fetch first|non-fast-forward"; then
+  # the repository already has older files: replace them completely with this version
+  echo "The repository already has older files. Replacing them with the new version."
+  if OUT="$(git -c credential.helper= push -f -u "$PUSH_URL" main 2>&1)"; then PUSHED=yes; fi
+fi
+if [ "$PUSHED" != "yes" ]; then
   OUT="${OUT//$GH_TOKEN/***}"
   echo "$OUT"
   if echo "$OUT" | grep -qi "workflow"; then die "The token needs the \"workflow\" permission. Make a new token with the boxes repo AND workflow ticked."; fi
