@@ -1,0 +1,20 @@
+{
+  "title": "Faster downloads and a smarter editor",
+  "why": "YouTube changed how videos are delivered, so older versions can no longer download reliably.",
+  "notes": {
+    "en": [
+      {
+        "title": "Downloads work again",
+        "body": "We updated the download engines for the latest YouTube changes."
+      },
+      {
+        "title": "New: click a line to jump",
+        "body": "Click any line in the transcript to play from that moment."
+      },
+      {
+        "title": "Smaller and faster",
+        "body": "Start-up is quicker and uses less memory."
+      }
+    ]
+  }
+}

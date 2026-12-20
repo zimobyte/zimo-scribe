@@ -1,0 +1,228 @@
+name: Build Windows app
+
+# Runs ONLY on purpose, so it never burns your free build minutes by accident:
+#   * by hand:  Actions -> Build Windows app -> Run workflow   (you can paste video links to test for real)
+#   * when you push a release tag such as v1.0.0
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      test_urls:
+        description: "Optional: video links to test for real (YouTube, Instagram, TikTok, X), separated by spaces"
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # needed only to attach files to a GitHub Release on tags
+
+jobs:
+  ui-tests:
+    name: Interface tests (browser)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: npm install --no-save playwright@1.49.1
+      - run: npx playwright install --with-deps chromium
+      - run: node tests/ui/check_ui.js
+      - run: node tests/ui/flows.js
+
+  build:
+    name: Build, test everything, package
+    runs-on: windows-latest
+    timeout-minutes: 75   # a hung step can never eat hours of free build time again
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Download Deno (JavaScript runtime that yt-dlp needs for YouTube)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile deno.zip
+          Expand-Archive deno.zip -DestinationPath bin -Force
+          Remove-Item deno.zip
+          & bin\deno.exe --version
+
+      - name: Unit tests
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          python -m pytest -q
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Re-running only the failed tests once (in case of a timing slip on a busy runner)"
+            python -m pytest -q --lf
+          }
+          exit $LASTEXITCODE
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = python -c "from zimo_scribe.version import __version__; print(__version__)"
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Version $v"
+
+      - name: Build the program (PyInstaller)
+        timeout-minutes: 30
+        run: pyinstaller --noconfirm zimo_scribe.spec
+
+      - name: Self-test the built program
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          function Run-Timed($file, $arguments, $seconds) {
+            $p = if ($arguments) { Start-Process -FilePath $file -ArgumentList $arguments -PassThru } else { Start-Process -FilePath $file -PassThru }
+            $null = $p.Handle
+            if (-not $p.WaitForExit($seconds * 1000)) { $p.Kill($true); throw "Timed out after $seconds seconds: $file $arguments" }
+            return $p.ExitCode
+          }
+          New-Item -ItemType Directory -Force reports | Out-Null
+          $code = Run-Timed "dist\ZimoScribe\ZimoScribe.exe" "--selftest" 300
+          if (Test-Path "$env:TEMP\zimo-scribe-selftest.txt") { Get-Content "$env:TEMP\zimo-scribe-selftest.txt"; Copy-Item "$env:TEMP\zimo-scribe-selftest.txt" "reports\selftest-report.txt" } else { Write-Host "No self-test report was written" }
+          if ($code -ne 0) { throw "Self-test failed (exit code $code)" }
+
+      - name: Real end-to-end test of the built program (model download, speech to text, video, exports, library, sites)
+        id: e2e
+        continue-on-error: true
+        timeout-minutes: 40
+        shell: pwsh
+        env:
+          ZIMO_SCRIBE_E2E_URLS: ${{ github.event.inputs.test_urls }}
+          ZIMO_SCRIBE_E2E_GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ZIMO_SCRIBE_E2E_REPORT_DIR: ${{ github.workspace }}\reports
+        run: |
+          function Run-Timed($file, $arguments, $seconds) {
+            $p = if ($arguments) { Start-Process -FilePath $file -ArgumentList $arguments -PassThru } else { Start-Process -FilePath $file -PassThru }
+            $null = $p.Handle
+            if (-not $p.WaitForExit($seconds * 1000)) { $p.Kill($true); throw "Timed out after $seconds seconds: $file $arguments" }
+            return $p.ExitCode
+          }
+          New-Item -ItemType Directory -Force reports | Out-Null
+          $code = 1; $why = ""
+          try { $code = Run-Timed "dist\ZimoScribe\ZimoScribe.exe" "--e2e" 2100 } catch { $why = "$_" }
+          Get-Process ZimoScribe, ffmpeg -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (Test-Path "$env:TEMP\zimo-scribe-e2e.txt") {
+            Get-Content "$env:TEMP\zimo-scribe-e2e.txt"
+            Copy-Item "$env:TEMP\zimo-scribe-e2e.txt" "reports\e2e-report.txt"
+            "## End-to-end report`n``````n$(Get-Content "$env:TEMP\zimo-scribe-e2e.txt" -Raw)`n``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } else { Write-Host "No e2e report was written" }
+          if (Test-Path "$env:TEMP\zimo-scribe-e2e-trace.txt") { Write-Host "--- where the program was stuck ---"; Get-Content "$env:TEMP\zimo-scribe-e2e-trace.txt" -Tail 80 }
+          if ($why) { throw $why }
+          if ($code -ne 0) { throw "End-to-end test failed (exit code $code). See reports/e2e-report.txt" }
+
+      - name: Start the real window, check it stays open, take a screenshot
+        id: smoke
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force reports | Out-Null
+          $env:ZIMO_SCRIBE_DATA_DIR = Join-Path $env:RUNNER_TEMP "smoke-data"
+          $proc = Start-Process -FilePath "dist\ZimoScribe\ZimoScribe.exe" -PassThru
+          Start-Sleep -Seconds 30
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("reports\window-screenshot.png")
+          $log = Join-Path $env:ZIMO_SCRIBE_DATA_DIR "logs\app.log"
+          if (Test-Path $log) { Copy-Item $log "reports\window-app.log"; Get-Content $log -Tail 40 }
+          if ($proc.HasExited) { throw "The window closed by itself (exit code $($proc.ExitCode)). See reports/window-app.log" }
+          if ((Test-Path $log) -and (Select-String -Path $log -Pattern "fatal" -Quiet)) { throw "The log reports a fatal error" }
+          Stop-Process -Id $proc.Id -Force
+
+      - name: Build the installer (Inno Setup)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.ver.outputs.version }}" installer\zimo_scribe.iss
+
+      - name: Test the installer (install silently, self-test the installed copy, uninstall)
+        id: inst
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          function Run-Timed($file, $arguments, $seconds) {
+            $p = if ($arguments) { Start-Process -FilePath $file -ArgumentList $arguments -PassThru } else { Start-Process -FilePath $file -PassThru }
+            $null = $p.Handle
+            if (-not $p.WaitForExit($seconds * 1000)) { $p.Kill($true); throw "Timed out after $seconds seconds: $file $arguments" }
+            return $p.ExitCode
+          }
+          New-Item -ItemType Directory -Force reports | Out-Null
+          $dir = "C:\zimo-scribe-installed"
+          $setup = Get-ChildItem dist\ZimoScribe-Setup-*.exe | Select-Object -First 1
+          # The silent installer starts the app when it finishes, so we wait for the installer process only (never for its children).
+          $code = Run-Timed $setup.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=$dir" 180
+          if ($code -ne 0) { throw "Installer exit code $code" }
+          if (-not (Test-Path "$dir\ZimoScribe.exe")) { throw "ZimoScribe.exe was not installed" }
+          Start-Sleep -Seconds 5
+          Get-Process ZimoScribe -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          $t = Run-Timed "$dir\ZimoScribe.exe" "--selftest" 300
+          if (Test-Path "$env:TEMP\zimo-scribe-selftest.txt") { Copy-Item "$env:TEMP\zimo-scribe-selftest.txt" "reports\installed-selftest.txt" }
+          if ($t -ne 0) { throw "Self-test of the installed copy failed (exit code $t)" }
+          $u = Run-Timed "$dir\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES" 120
+          Start-Sleep -Seconds 3
+          if (Test-Path "$dir\ZimoScribe.exe") { throw "Uninstall left ZimoScribe.exe behind" }
+          Write-Host "Installer test passed: install, self-test, uninstall"
+
+      - name: Make the portable zip (release tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\ZimoScribe\* -DestinationPath "dist\ZimoScribe-portable-${{ steps.ver.outputs.version }}.zip"
+          # A second copy with a name that never changes, so the README button can link to ".../releases/latest/download/ZimoScribe-Setup.exe".
+          Copy-Item (Get-ChildItem dist\ZimoScribe-Setup-*.exe | Select-Object -First 1).FullName dist\ZimoScribe-Setup.exe
+
+      # Free GitHub accounts have only 0.5 GB of "artifact" storage, which fills up quickly. So the results are saved as a PRIVATE
+      # DRAFT RELEASE instead (Code page -> Releases). Release files do not use that storage and nobody but you can see a draft.
+      - name: Save the installer and all reports as a private draft release
+        if: always() && !startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-build-${{ github.run_number }}
+          name: "Test build ${{ github.run_number }} (${{ steps.ver.outputs.version }})"
+          body: "Private test build. Open reports (e2e-report.txt, selftest, window-screenshot.png) and the installer from the files below."
+          draft: true
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: false
+          files: |
+            dist/ZimoScribe-Setup-*.exe
+            reports/*
+
+      - name: Attach to the GitHub Release (tags only)
+        if: always() && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ZimoScribe-Setup-*.exe
+            dist/ZimoScribe-Setup.exe
+            dist/ZimoScribe-portable-*.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+
+      - name: Final verdict
+        if: always()
+        shell: pwsh
+        run: |
+          $bad = @()
+          if ("${{ steps.e2e.outcome }}" -eq "failure") { $bad += "end-to-end test" }
+          if ("${{ steps.smoke.outcome }}" -eq "failure") { $bad += "window start test" }
+          if ("${{ steps.inst.outcome }}" -eq "failure") { $bad += "installer test" }
+          if ($bad.Count -gt 0) { throw "These checks failed: $($bad -join ', '). The files and reports were still saved in the private draft release (Code page -> Releases)." }
+          Write-Host "All checks passed."

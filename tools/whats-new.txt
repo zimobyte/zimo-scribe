@@ -1,0 +1,9 @@
+# What's new: shown to every user in the update box. One line per item:  Short title | One sentence
+# Lines starting with # are ignored. Up to 8 lines. Keep them short and friendly. Replace the lines below for each update.
+Everything is free | Two-language subtitles, hiding private details, audio clips and meeting minutes are now free for everyone. There is no paid tier.
+Hold to talk | Dictation can work like a walkie-talkie: hold the shortcut while you speak, let go to write (Settings > Dictation).
+Cleaner dictation | Removes "uh" and "hmm" by itself, and a list of your own word fixes, such as names and brands.
+Clean up and cut | Shorten long pauses, remove um and uh, or cut chosen lines out of the audio or video, straight from the transcript.
+Subtitles on video | Draw the subtitles onto the picture of a video.
+Faster European languages (beta) | Optional Parakeet model for 25 European languages, much faster. Falls back to Whisper if anything goes wrong.
+Tray icon | Keep dictation running in the background and start with Windows.

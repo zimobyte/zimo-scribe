@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+build/
+dist/
+.pytest_cache/
+node_modules/
+
+# Release signing: NEVER commit these. The private key lives only on your own PC.
+*.private.key
+.clipscript-keys/
+.zimo-scribe-keys/
+release/
+*.zimoscribeupdate
+
+# local tools / downloads
+bin/deno.exe
+bin/deno
+.venv/
+
+.venv-test/
+reports-local/
